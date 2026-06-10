@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useRef } from 'react';
 import {
-  Box, Flex, VStack, HStack, Text, Input, IconButton
+  Box, Flex, VStack, HStack, Text, Input, IconButton, useToast
 } from '@chakra-ui/react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
@@ -8,11 +8,29 @@ import {
   ref, onValue, push, onChildAdded, onDisconnect,
   set, remove, get, query, orderByChild, endAt
 } from 'firebase/database';
-import { db, GLOBAL_MSG_TTL } from '../config/firebase';
-import { FiSend, FiArrowLeft } from 'react-icons/fi';
+import { db, GLOBAL_MSG_TTL, CLOUDINARY_UPLOAD_URL, CLOUDINARY_PRESET } from '../config/firebase';
+import { FiSend, FiArrowLeft, FiImage, FiDownload } from 'react-icons/fi';
+import imageCompression from 'browser-image-compression';
 
 function formatTime(ts) {
   return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+function getFileExtension(filename) {
+  return filename.split('.').pop().toLowerCase();
+}
+
+function getFileIcon(filename) {
+  const ext = getFileExtension(filename);
+  const videoExts = ['mp4', 'mov', 'avi', 'webm', 'mkv', 'flv', 'wmv', 'mod'];
+  const docExts = ['pdf', 'doc', 'docx', 'txt', 'xls', 'xlsx', 'ppt', 'pptx'];
+  const codeExts = ['js', 'ts', 'jsx', 'tsx', 'py', 'json', 'html', 'css'];
+  
+  if (videoExts.includes(ext)) return '🎬';
+  if (docExts.includes(ext)) return '📄';
+  if (codeExts.includes(ext)) return '💻';
+  if (ext === 'zip' || ext === 'rar' || ext === '7z') return '📦';
+  return '📎';
 }
 
 function linkify(text) {
@@ -27,11 +45,14 @@ function linkify(text) {
 export default function GlobalRoom() {
   const { guestUser, logoutGuest } = useAuth();
   const navigate = useNavigate();
+  const toast = useToast();
 
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
   const [onlineCount, setOnlineCount] = useState(0);
+  const [uploading, setUploading] = useState(false);
   const bottomRef = useRef(null);
+  const fileInputRef = useRef(null);
 
   useEffect(() => {
     if (!guestUser || !guestUser.isGuest) { navigate('/auth'); return; }
@@ -45,7 +66,7 @@ export default function GlobalRoom() {
 
     const u1 = onValue(presenceRef, s => setOnlineCount(s.exists() ? Object.keys(s.val()).length : 0));
 
-    // Purge expired messages (15 mins)
+    // Purge expired messages
     const purge = async () => {
       const cutoff = Date.now() - GLOBAL_MSG_TTL;
       const oq = query(messagesDbRef, orderByChild('ts'), endAt(cutoff));
@@ -81,6 +102,92 @@ export default function GlobalRoom() {
 
   const handleInput = e => {
     setInput(e.target.value);
+  };
+
+  const uploadFile = async (file) => {
+    try {
+      const ext = getFileExtension(file.name);
+      const isImage = ['jpg', 'jpeg', 'png', 'gif', 'webp'].includes(ext);
+      const isVideo = ['mp4', 'mov', 'avi', 'webm', 'mkv', 'flv', 'wmv'].includes(ext);
+
+      let fileToUpload = file;
+      
+      // Compress images only
+      if (isImage) {
+        fileToUpload = await imageCompression(file, { 
+          maxSizeMB: 0.5, 
+          maxWidthOrHeight: 1024, 
+          useWebWorker: true 
+        });
+      }
+      // Compress videos if too large
+      else if (isVideo && file.size > 10 * 1024 * 1024) { // 10MB
+        toast({ 
+          title: 'Video is large (>10MB). Uploading may take longer.', 
+          status: 'info', 
+          duration: 3,
+          isClosable: true 
+        });
+      }
+      // Warn if file is over 50MB
+      else if (file.size > 50 * 1024 * 1024) {
+        throw new Error('File is too large (max 50MB)');
+      }
+      
+      const form = new FormData();
+      form.append('file', fileToUpload);
+      form.append('upload_preset', CLOUDINARY_PRESET);
+      
+      const r = await fetch(CLOUDINARY_UPLOAD_URL, { method: 'POST', body: form });
+      const j = await r.json();
+      if (j.error) throw new Error(j.error.message);
+      
+      return {
+        url: j.secure_url,
+        filename: file.name,
+        filesize: file.size,
+        isImage,
+        isVideo,
+        resourceType: j.resource_type
+      };
+    } catch (err) {
+      throw err;
+    }
+  };
+
+  const handleFileSelect = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    
+    setUploading(true);
+    try {
+      const fileData = await uploadFile(file);
+      const now = Date.now();
+      
+      await push(ref(db, `global/messages`), {
+        text: fileData.url,
+        filename: fileData.filename,
+        filesize: fileData.filesize,
+        isImage: fileData.isImage,
+        isVideo: fileData.isVideo,
+        resourceType: fileData.resourceType,
+        name: guestUser.username,
+        avatar: null,
+        ts: now
+      });
+      
+      toast({ 
+        title: 'File uploaded successfully!', 
+        status: 'success', 
+        duration: 2,
+        isClosable: true 
+      });
+    } catch (err) {
+      toast({ title: `Upload error: ${err.message}`, status: 'error', isClosable: true });
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
   };
 
   const sendMessage = async () => {
@@ -185,7 +292,65 @@ export default function GlobalRoom() {
                 )}
                 {group.map((msg, mi) => (
                   <Box key={msg.id}>
-                    {msg.text && (
+                    {msg.isImage ? (
+                      <Box
+                        as="img" src={msg.text} alt="shared image"
+                        maxW="280px" maxH="280px"
+                        borderRadius={
+                          isMine
+                            ? mi === group.length-1 ? '18px 18px 4px 18px' : '18px 18px 18px 18px'
+                            : mi === group.length-1 ? '18px 18px 18px 4px' : '18px 18px 18px 18px'
+                        }
+                        boxShadow={isMine ? '0 2px 12px rgba(108,99,255,0.25)' : '0 2px 12px rgba(0,0,0,0.3)'}
+                        cursor="pointer"
+                        _hover={{ opacity: 0.9 }}
+                        onClick={() => window.open(msg.text, '_blank')}
+                      />
+                    ) : msg.isVideo ? (
+                      <Box
+                        as="video" 
+                        src={msg.text} 
+                        maxW="280px" maxH="280px"
+                        borderRadius={
+                          isMine
+                            ? mi === group.length-1 ? '18px 18px 4px 18px' : '18px 18px 18px 18px'
+                            : mi === group.length-1 ? '18px 18px 18px 4px' : '18px 18px 18px 18px'
+                        }
+                        boxShadow={isMine ? '0 2px 12px rgba(108,99,255,0.25)' : '0 2px 12px rgba(0,0,0,0.3)'}
+                        controls
+                        style={{ display: 'block' }}
+                      />
+                    ) : msg.filename ? (
+                      <Box
+                        px={3} py={2}
+                        bg={isMine
+                          ? 'linear-gradient(135deg, rgba(108,99,255,0.7), rgba(74,67,204,0.8))'
+                          : 'rgba(255,255,255,0.07)'}
+                        backdropFilter="blur(8px)"
+                        border={isMine ? '1px solid rgba(108,99,255,0.4)' : '1px solid rgba(255,255,255,0.08)'}
+                        borderRadius={
+                          isMine
+                            ? mi === group.length-1 ? '18px 18px 4px 18px' : '18px 18px 18px 18px'
+                            : mi === group.length-1 ? '18px 18px 18px 4px' : '18px 18px 18px 18px'
+                        }
+                        boxShadow={isMine ? '0 2px 12px rgba(108,99,255,0.25)' : 'none'}
+                        cursor="pointer"
+                        _hover={{ opacity: 0.8 }}
+                        onClick={() => window.open(msg.text, '_blank')}
+                        display="flex" alignItems="center" gap={2}
+                      >
+                        <Text fontSize="20px">{getFileIcon(msg.filename)}</Text>
+                        <VStack spacing={0} align="start" minW={0}>
+                          <Text fontSize="12px" color="white" fontWeight="600" noOfLines={1} wordBreak="break-all">
+                            {msg.filename}
+                          </Text>
+                          <Text fontSize="10px" color={isMine ? 'rgba(255,255,255,0.6)' : 'whiteAlpha.500'}>
+                            {msg.filesize ? (msg.filesize / 1024 / 1024).toFixed(1) + ' MB' : ''}
+                          </Text>
+                        </VStack>
+                        <FiDownload size={16} ml="auto" flexShrink={0} />
+                      </Box>
+                    ) : (
                       <Box
                         px={4} py={2}
                         bg={isMine
@@ -229,7 +394,26 @@ export default function GlobalRoom() {
         borderTop="1px solid rgba(255,255,255,0.05)"
         flexShrink={0}
       >
-        <HStack spacing={2} align="center">
+        <HStack spacing={2} align="flex-end">
+          <IconButton
+            icon={<FiImage size={18} />}
+            size="md" h="44px" w="44px" borderRadius="12px"
+            bg="rgba(255,255,255,0.06)"
+            color="whiteAlpha.600"
+            border="1px solid rgba(255,255,255,0.07)"
+            _hover={{ bg: 'rgba(255,255,255,0.1)', color: 'white' }}
+            transition="all 0.2s"
+            isLoading={uploading}
+            onClick={() => fileInputRef.current?.click()}
+            title="Upload any file (images, videos, documents, archives, etc.)"
+            aria-label="Upload file"
+          />
+          <input
+            ref={fileInputRef}
+            type="file"
+            hidden
+            onChange={handleFileSelect}
+          />
           <Box
             flex={1}
             bg="rgba(255,255,255,0.06)"
